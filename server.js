@@ -4,10 +4,11 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 
 const MAX_PLAYERS = 5;
+const MIN_BUILD = Number(process.env.MIN_BUILD || 8); // versions plus anciennes refusées
 const rooms = new Map();
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok: true, service: "zato-metatra-server", version: 3, database: !!process.env.UPSTASH_REDIS_REST_URL, rooms: rooms.size }));
+  res.end(JSON.stringify({ ok: true, service: "zato-metatra-server", version: 4, min_build: MIN_BUILD, database: !!process.env.UPSTASH_REDIS_REST_URL, rooms: rooms.size }));
 });
 const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 
@@ -32,12 +33,21 @@ function pushState(r) {
   };
   everyone(r).forEach((c) => send(c, { ...state, role: r.players.has(c) ? "player" : "spectator" }));
 }
+// Fin commune : tous arrivés, ou 10 s après le premier.
+function endRace(r) {
+  if (!r.racing) return;
+  clearTimeout(r.timer);
+  clearTimeout(r.limit);
+  r.timer = null;
+  r.racing = false;
+  const rank = (c) => (c.progress >= 1 ? c.time : 1e6 - c.progress);
+  toRoom(r, { type: "race_over", results: [...r.players].sort((a, b) => rank(a) - rank(b))
+    .map((c) => ({ id: c.id, name: c.name, color: c.color, progress: c.progress, time: c.time })) });
+  pushState(r);
+  pushList();
+}
 function checkEnd(r) {
-  if (r.racing && [...r.players].every((c) => c.done)) {
-    r.racing = false;
-    pushState(r);
-    pushList();
-  }
+  if (r.racing && [...r.players].every((c) => c.done)) endRace(r);
 }
 function leave(ws) {
   const r = ws.room;
@@ -101,6 +111,11 @@ const actions = {
   },
   board: sendBoard,
   hello(ws, m) {
+    ws.build = Number(m.build) || 0;
+    if (ws.build < MIN_BUILD) {
+      send(ws, { type: "error", message: "Nouvelle version disponible : mettez à jour le jeu." });
+      return send(ws, { type: "update", min: MIN_BUILD, url: process.env.UPDATE_URL || "" });
+    }
     ws.name = String(m.name || "JOUEUR").trim().slice(0, 16) || "JOUEUR";
     ws.color = String(m.color || "22c8ff").replace("#", "").slice(0, 6);
     if (ws.room) pushState(ws.room); else send(ws, { type: "rooms", rooms: roomList() });
@@ -161,7 +176,8 @@ const actions = {
     if ([...r.players].some((c) => c !== ws && !c.ready))
       return send(ws, { type: "error", message: "Tout le monde n'est pas prêt." });
     r.racing = true;
-    r.players.forEach((c) => { c.ready = false; c.done = false; c.progress = 0; });
+    r.limit = setTimeout(() => endRace(r), 600000);
+    r.players.forEach((c) => { c.ready = false; c.done = false; c.progress = 0; c.time = 0; });
     pushState(r);
     toRoom(r, {
       type: "race_start", track_id: r.track_id, text_lang: r.text_lang,
@@ -175,7 +191,15 @@ const actions = {
     if (!r || !r.players.has(ws)) return;
     ws.progress = Math.min(Math.max(Number(m.progress) || 0, 0), 1);
     toRoom(r, { type: "progress", id: ws.id, progress: ws.progress, wpm: Number(m.wpm) || 0, done: !!m.done, time: Number(m.time) || 0 }, ws);
-    if (m.done) { ws.done = true; checkEnd(r); }
+    if (m.done && r.racing) {
+      ws.done = true;
+      ws.time = Number(m.time) || 0;
+      if (!r.timer) {
+        r.timer = setTimeout(() => endRace(r), 10000);
+        toRoom(r, { type: "race_ending", seconds: 10 });
+      }
+      checkEnd(r);
+    }
   },
   emoji(ws, m) {
     if (ws.room) toRoom(ws.room, { type: "emoji", id: ws.id, name: ws.name, emoji: String(m.emoji || "").slice(0, 8) }, ws);
@@ -190,7 +214,7 @@ wss.on("connection", (ws) => {
   ws.on("message", (raw) => {
     let m;
     try { m = JSON.parse(String(raw)); } catch { return; }
-    if (m && Object.hasOwn(actions, m.type)) actions[m.type](ws, m);
+    if (m && Object.hasOwn(actions, m.type) && (m.type === "hello" || ws.build >= MIN_BUILD)) actions[m.type](ws, m);
   });
   send(ws, { type: "welcome", id: ws.id });
 });
