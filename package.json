@@ -1,0 +1,12 @@
+{
+  "name": "zato-metatra-server",
+  "version": "4.0.0",
+  "description": "Serveur WebSocket multijoueur léger pour ZATO METATRA V4",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
