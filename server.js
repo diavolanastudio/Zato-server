@@ -7,7 +7,7 @@ const MAX_PLAYERS = 5;
 const rooms = new Map();
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ ok: true, service: "zato-metatra-server", version: 2, rooms: rooms.size }));
+  res.end(JSON.stringify({ ok: true, service: "zato-metatra-server", version: 3, database: !!process.env.UPSTASH_REDIS_REST_URL, rooms: rooms.size }));
 });
 const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 
@@ -65,7 +65,41 @@ function enter(ws, r) {
   pushList();
 }
 
+// Classement : conservé dans Upstash Redis si configuré, sinon en mémoire.
+const DB = process.env.UPSTASH_REDIS_REST_URL;
+const board = new Map();
+const redis = (command) => fetch(DB, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${process.env.UPSTASH_REDIS_REST_TOKEN}` },
+  body: JSON.stringify(command),
+}).then((r) => r.json()).catch((e) => (console.error("base:", e.message), {}));
+if (DB) redis(["HGETALL", "zato:board"]).then(({ result = [] }) => {
+  for (let i = 0; i < result.length; i += 2) board.set(result[i], JSON.parse(result[i + 1]));
+});
+const num = (v, max) => Math.min(Math.max(Number(v) || 0, 0), max);
+const sendBoard = (ws) => send(ws, { type: "board", rows: [...board.values()].sort((a, b) => b.best_wpm - a.best_wpm).slice(0, 200) });
+
 const actions = {
+  score(ws, m) {
+    const e = m.row || {};
+    const wpm = num(e.best_wpm, 250);
+    if (!m.uid || !wpm) return;
+    const track = String(e.track_id || "piste_1").slice(0, 16);
+    const name = String(e.username || "JOUEUR").slice(0, 16);
+    const key = `${String(m.uid).slice(0, 24)}|${name}|${track}`;
+    const old = board.get(key);
+    const row = old && old.best_wpm >= wpm ? old : {
+      username: name, color: String(e.color || "22c8ff").slice(0, 6), best_wpm: wpm,
+      best_accuracy: num(e.best_accuracy, 100), track_id: track, lang: String(e.lang || "fr").slice(0, 4),
+      time: num(e.time, 3600), motto: String(e.motto || "").slice(0, 60),
+    };
+    row.wins = num(e.wins, 1e6);
+    row.races = num(e.races, 1e6);
+    board.set(key, row);
+    if (DB) redis(["HSET", "zato:board", key, JSON.stringify(row)]);
+    sendBoard(ws);
+  },
+  board: sendBoard,
   hello(ws, m) {
     ws.name = String(m.name || "JOUEUR").trim().slice(0, 16) || "JOUEUR";
     ws.color = String(m.color || "22c8ff").replace("#", "").slice(0, 6);
